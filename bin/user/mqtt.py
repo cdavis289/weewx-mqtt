@@ -1,9 +1,29 @@
 # Copyright 2013-2022 Matthew Wall
 # Distributed under the terms of the GNU Public License (GPLv3)
 """
-Upload data to MQTT server
+Upload WeeWX loop packets and/or archive records to an MQTT broker.
 
-This service requires the python bindings for mqtt:
+Local patched version notes
+---------------------------
+This copy is based on weewx-mqtt v0.24 and has been locally updated for the
+current Docker/WeeWX setup.
+
+Local changes:
+  - Supports newer paho-mqtt versions by creating the MQTT client with
+    mqtt.CallbackAPIVersion.VERSION2 when available.
+  - Keeps compatibility with older paho-mqtt versions that do not expose
+    CallbackAPIVersion.
+  - URL-decodes MQTT username/password before authentication. This allows
+    URL-encoded reserved characters in server_url, such as a password ending
+    in "@" encoded as "%40".
+  - Waits briefly after mc.loop_start() for the Paho background loop to finish
+    connecting before publish() is called.
+  - Uses the MQTTMessageInfo.rc return value from publish(), which is compatible
+    with newer paho-mqtt versions.
+  - Applies configured qos to individual topic publishes as well as aggregate
+    publishes.
+
+This service requires the Python bindings for MQTT:
 
    pip install paho-mqtt
 
@@ -14,6 +34,13 @@ Minimal configuration:
         server_url = mqtt://username:password@localhost:1883/
         topic = weather
         unit_system = METRIC
+
+If the MQTT username or password contains URL-reserved characters, encode them
+in server_url. For example, a password ending in "@" should use "%40":
+
+[StdRestful]
+    [[MQTT]]
+        server_url = mqtt://username:password%40@localhost:1883/
 
 Other MQTT options can be specified:
 
@@ -36,6 +63,13 @@ Bind to loop packets or archive records:
     [[MQTT]]
         ...
         binding = loop # options are loop or archive
+
+To bind to both loop packets and archive records:
+
+[StdRestful]
+    [[MQTT]]
+        ...
+        binding = loop, archive
 
 Use the inputs map to customize name, format, or unit for any observation.
 Note that starting with v0.24, option 'units' was renamed to 'unit', although
@@ -60,10 +94,10 @@ To change the data binding:
         ...
         data_binding = wx_binding # or any other valid data binding
 
-Use TLS to encrypt connection to broker.  The TLS options will be passed to
-Paho client tls_set method.  Refer to Paho client documentation for details:
+Use TLS to encrypt connection to broker. The TLS options will be passed to the
+Paho client tls_set method. Refer to Paho client documentation for details:
 
-  https://eclipse.org/paho/clients/python/docs/
+  https://eclipse.dev/paho/files/paho.mqtt.python/html/client.html
 
 [StdRestful]
     [[MQTT]]
@@ -80,18 +114,11 @@ Paho client tls_set method.  Refer to Paho client documentation for details:
             #   Default is 'required'.
             cert_reqs = required
             # SSL/TLS protocol (optional).
-            #   Options include sslv2, sslv23, sslv3, tls, tlsv1, tlsv11,
-            #   tlsv12.
-            #   Default is 'tlsv12'
-            #   Not all options are supported by all systems.
-            #   OpenSSL version till 1.0.0.h supports sslv2, sslv3 and tlsv1
-            #   OpenSSL >= 1.0.1 supports tlsv11 and tlsv12
-            #   OpenSSL >= 1.1.1 support TLSv1.3 (use tls_version = tls)
-            #   Check your OpenSSL protocol support with:
-            #   openssl s_client -help 2>&1  > /dev/null | egrep "\-(ssl|tls)[^a-z]"
-            tls_version = tlsv12
+            #   Prefer tls where supported.
+            #   Legacy options include sslv23, tlsv1, tlsv11, and tlsv12.
+            tls_version = tls
             # Allowable encryption ciphers (optional).
-            #   To specify multiple cyphers, delimit with commas and enclose
+            #   To specify multiple ciphers, delimit with commas and enclose
             #   in quotes.
             #ciphers =
 """
@@ -102,9 +129,9 @@ except ImportError:
     import Queue
 
 try:
-    from urllib.parse import urlparse
+    from urllib.parse import urlparse, unquote
 except ImportError:
-    from urlparse import urlparse
+    from urlparse import urlparse, unquote
 
 import paho.mqtt.client as mqtt
 import random
@@ -127,7 +154,7 @@ import weewx.restx
 import weewx.units
 from weeutil.weeutil import to_int, to_bool, accumulateLeaves
 
-VERSION = "0.24"
+VERSION = "0.24-local-paho2"
 
 if weewx.__version__ < "3":
     raise weewx.UnsupportedFeature("weewx 3 is required, found %s" %
@@ -138,21 +165,29 @@ try:
     import weeutil.logger
     import logging
     log = logging.getLogger(__name__)
+
     def logdbg(msg):
         log.debug(msg)
+
     def loginf(msg):
         log.info(msg)
+
     def logerr(msg):
         log.error(msg)
+
 except ImportError:
     # old-style weewx logging
     import syslog
+
     def logmsg(level, msg):
         syslog.syslog(level, 'restx: MQTT: %s' % msg)
+
     def logdbg(msg):
         logmsg(syslog.LOG_DEBUG, msg)
+
     def loginf(msg):
         logmsg(syslog.LOG_INFO, msg)
+
     def logerr(msg):
         logmsg(syslog.LOG_ERR, msg)
 
@@ -161,6 +196,17 @@ def _compat(d, old_label, new_label):
     if old_label in d and new_label not in d:
         d.setdefault(new_label, d[old_label])
         d.pop(old_label)
+
+
+def _make_mqtt_client(client_id):
+    """Create a Paho MQTT client compatible with paho-mqtt 1.x and 2.x."""
+    if hasattr(mqtt, "CallbackAPIVersion"):
+        return mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id=client_id
+        )
+    return mqtt.Client(client_id=client_id)
+
 
 def _obfuscate_password(url):
     parts = urlparse(url)
@@ -174,7 +220,15 @@ def _obfuscate_password(url):
         url = parts.geturl()
     return url
 
-# some unit labels are rather lengthy.  this reduces them to something shorter.
+def _normalize_config_list(value):
+    """Normalize WeeWX config values that may be strings or lists."""
+    if value is None:
+        return ''
+    if isinstance(value, (list, tuple)):
+        return ','.join(str(v).strip() for v in value if str(v).strip())
+    return str(value).strip()
+
+# some unit labels are rather lengthy. this reduces them to something shorter.
 UNIT_REDUCTIONS = {
     'degree_F': 'F',
     'degree_C': 'C',
@@ -192,13 +246,15 @@ UNIT_REDUCTIONS = {
     'uv_index': None,
     'percent': None,
     'unix_epoch': None,
-    }
+}
+
 
 # return the units label for an observation
 def _get_units_label(obs, unit_system, unit_type=None):
     if unit_type is None:
         (unit_type, _) = weewx.units.getStandardUnitType(unit_system, obs)
     return UNIT_REDUCTIONS.get(unit_type, unit_type)
+
 
 # get the template for an observation based on the observation key
 def _get_template(obs_key, overrides, append_units_label, unit_system):
@@ -235,9 +291,9 @@ class MQTT(weewx.restx.StdRESTbase):
         append_units_label: should units label be appended to name
         Default is True
 
-        obs_to_upload: Which observations to upload.  Possible values are
-        none or all.  When none is specified, only items in the inputs list
-        will be uploaded.  When all is specified, all observations will be
+        obs_to_upload: Which observations to upload. Possible values are
+        none or all. When none is specified, only items in the inputs list
+        will be uploaded. When all is specified, all observations will be
         uploaded, subject to overrides in the inputs list.
         Default is all
 
@@ -290,7 +346,7 @@ class MQTT(weewx.restx.StdRESTbase):
         loginf("data_binding is %s" % data_binding)
 
         # if we are supposed to augment the record with data from weather
-        # tables, then get the manager dict to do it.  there may be no weather
+        # tables, then get the manager dict to do it. there may be no weather
         # tables, so be prepared to fail.
         try:
             if site_dict.get('augment_record'):
@@ -333,13 +389,13 @@ class TLSDefaults(object):
         self.TLS_OPTIONS = [
             'ca_certs', 'certfile', 'keyfile',
             'cert_reqs', 'tls_version', 'ciphers'
-            ]
+        ]
         # map for Paho acceptable TLS cert request options
         self.CERT_REQ_OPTIONS = {
             'none': ssl.CERT_NONE,
             'optional': ssl.CERT_OPTIONAL,
             'required': ssl.CERT_REQUIRED
-            }
+        }
         # Map for Paho acceptable TLS version options. Some options are
         # dependent on the OpenSSL install so catch exceptions
         self.TLS_VER_OPTIONS = dict()
@@ -426,7 +482,7 @@ class MQTTThread(weewx.restx.RESTThread):
         self.augment_record = augment_record
         self.retain = retain
         self.qos = qos
-        self.aggregation = aggregation
+        self.aggregation = _normalize_config_list(aggregation)
         self.templates = dict()
         self.skip_upload = skip_upload
         self.mc = None
@@ -437,33 +493,54 @@ class MQTTThread(weewx.restx.RESTThread):
             return
         if time.time() - self.mc_try_time < self.retry_wait:
             return
+
         client_id = self.client_id
         if not client_id:
             pad = "%032x" % random.getrandbits(128)
             client_id = 'weewx_%s' % pad[:8]
-        mc = mqtt.Client(client_id=client_id)
+
+        mc = _make_mqtt_client(client_id)
         url = urlparse(self.server_url)
+
         if url.username is not None and url.password is not None:
-            mc.username_pw_set(url.username, url.password)
+            mc.username_pw_set(unquote(url.username), unquote(url.password))
+
         # if we have TLS opts configure TLS on our broker connection
         if len(self.tls_dict) > 0:
             mc.tls_set(**self.tls_dict)
+
         try:
             self.mc_try_time = time.time()
-            mc.connect(url.hostname, url.port)
+            mc.connect(url.hostname, url.port or 1883)
         except (socket.error, socket.timeout, socket.herror) as e:
             logerr('Failed to connect to MQTT server (%s): %s' %
-                    (_obfuscate_password(self.server_url), str(e)))
+                   (_obfuscate_password(self.server_url), str(e)))
             self.mc = None
             return
+
         mc.loop_start()
+
+        # Wait briefly for the Paho background loop to complete the connection.
+        # Without this, publish() can run before the client is fully connected.
+        for _ in range(50):
+            if mc.is_connected():
+                break
+            time.sleep(0.1)
+
+        if not mc.is_connected():
+            logerr('Failed to establish MQTT connection to %s' %
+                   _obfuscate_password(self.server_url))
+            mc.loop_stop()
+            self.mc = None
+            return
+
         loginf('client established for %s' %
                _obfuscate_password(self.server_url))
         self.mc = mc
 
     def filter_data(self, record):
         # if uploading everything, we must check the upload variables list
-        # every time since variables may come and go in a record.  use the
+        # every time since variables may come and go in a record. use the
         # inputs to override any generic template generation.
         if self.upload_all:
             for f in record:
@@ -498,6 +575,7 @@ class MQTTThread(weewx.restx.RESTThread):
                 data[name] = s
             except (TypeError, ValueError):
                 pass
+
         # FIXME: generalize this
         if 'latitude' in data and 'longitude' in data:
             parts = [str(data['latitude']), str(data['longitude'])]
@@ -513,27 +591,41 @@ class MQTTThread(weewx.restx.RESTThread):
             record = self.get_record(record, dbm)
         if self.unit_system is not None:
             record = weewx.units.to_std_system(record, self.unit_system)
+
         data = self.filter_data(record)
+
         if weewx.debug >= 2:
             logdbg("data: %s" % data)
+
         if self.skip_upload:
             loginf("skipping upload")
             return
+
         self.get_mqtt_client()
         if not self.mc:
             raise weewx.restx.FailedPost('MQTT client not available')
+
         if self.aggregation.find('aggregate') >= 0:
             tpc = self.topic + '/loop'
-            (res, mid) = self.mc.publish(tpc, json.dumps(data),
-                                         retain=self.retain, qos=self.qos)
-            if res != mqtt.MQTT_ERR_SUCCESS:
+            info = self.mc.publish(
+                tpc,
+                json.dumps(data),
+                retain=self.retain,
+                qos=self.qos
+            )
+            if info.rc != mqtt.MQTT_ERR_SUCCESS:
                 logerr("publish failed for %s: %s" %
-                       (tpc, mqtt.error_string(res)))
+                       (tpc, mqtt.error_string(info.rc)))
+
         if self.aggregation.find('individual') >= 0:
             for key in data:
                 tpc = self.topic + '/' + key
-                (res, mid) = self.mc.publish(tpc, data[key],
-                                             retain=self.retain)
-                if res != mqtt.MQTT_ERR_SUCCESS:
+                info = self.mc.publish(
+                    tpc,
+                    data[key],
+                    retain=self.retain,
+                    qos=self.qos
+                )
+                if info.rc != mqtt.MQTT_ERR_SUCCESS:
                     logerr("publish failed for %s: %s" %
-                           (tpc, mqtt.error_string(res)))
+                           (tpc, mqtt.error_string(info.rc)))
